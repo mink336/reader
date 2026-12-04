@@ -169,12 +169,10 @@ def translate_chunk_text(text: str) -> str:
 
     return "当前网络无法获取译文（请检查网络连接或稍后再试）"
 
-
 def lookup_word_info(word: str) -> dict:
-    """查询单词音标、中文释义与发音链接"""
     clean_w = re.sub(r"^[^a-zA-Z-]+|[^a-zA-Z-]+$", "", word).lower()
     if not clean_w:
-        return {"word": word, "phonetic": "", "meaning": "", "audio_url": ""}
+        return {"word": word, "phonetic": "", "meaning": "未识别到有效英文单词", "audio_url": ""}
     if clean_w in _word_cache:
         return _word_cache[clean_w]
 
@@ -185,7 +183,7 @@ def lookup_word_info(word: str) -> dict:
     try:
         resp = requests.get(
             f"https://api.dictionaryapi.dev/api/v2/entries/en/{clean_w}",
-            timeout=5,
+            timeout=4,
         )
         if resp.ok:
             entries = resp.json()
@@ -203,22 +201,22 @@ def lookup_word_info(word: str) -> dict:
                         defn = d_item.get("definition", "").strip()
                         if defn:
                             en_defs.append(f"[{part}] {defn}" if part else defn)
-                        if len(en_defs) >= 3:
+                        if len(en_defs) >= 2:
                             break
-                    if len(en_defs) >= 3:
+                    if len(en_defs) >= 2:
                         break
     except Exception:
         pass
 
     zh_meaning = translate_chunk_text(clean_w)
-    combined = f"中文：{zh_meaning}"
+    parts = [f"中文：{zh_meaning}"]
     if en_defs:
-        combined += "  |  英释：" + "；".join(en_defs[:2])
+        parts.append("英释：" + "；".join(en_defs))
 
     info = {
         "word": clean_w,
-        "phonetic": phonetic or "/无音标/",
-        "meaning": combined,
+        "phonetic": phonetic or "/暂无音标/",
+        "meaning": "  |  ".join(parts),
         "audio_url": audio_url,
     }
     _word_cache[clean_w] = info
@@ -442,25 +440,35 @@ class ReaderGUI:
     def _apply_hover_result(self, chunk_txt: str, zh: str):
         if chunk_txt == self._last_hover_chunk:
             self.hover_var.set(f"语块：{chunk_txt}\n译文：{zh}")
-
+            
     def _on_word_double_click(self, event):
         tk_idx = self.text_area.index(f"@{event.x},{event.y}")
-        word_start = self.text_area.index(f"{tk_idx} wordstart")
-        word_end = self.text_area.index(f"{tk_idx} wordend")
-        raw_word = self.text_area.get(word_start, word_end).strip()
-        clean_w = re.sub(r"^[^a-zA-Z-]+|[^a-zA-Z-]+$", "", raw_word)
-        if not clean_w:
+        line_num, col_str = tk_idx.split(".")
+        col = int(col_str)
+        line_text = self.text_area.get(f"{line_num}.0", f"{line_num}.end")
+
+        target_word = ""
+        start_col = None
+        end_col = None
+        for m in re.finditer(r"[A-Za-z]+(?:-[A-Za-z]+)*", line_text):
+            if m.start() <= col <= m.end():
+                target_word = m.group(0)
+                start_col, end_col = m.start(), m.end()
+                break
+
+        if not target_word:
+            self.word_title_var.set("未选中英文单词")
+            self.word_detail_var.set("请双击英文字母位置（避开分隔符 | 或纯标点）。")
             return
 
-        # 高亮双击的单词
         self.text_area.tag_remove("word_hi", "1.0", tk.END)
-        self.text_area.tag_add("word_hi", word_start, word_end)
+        self.text_area.tag_add("word_hi", f"{line_num}.{start_col}", f"{line_num}.{end_col}")
 
-        self.word_title_var.set(f"{clean_w}  （查询中...）")
+        self.word_title_var.set(f"{target_word}  （查询中...）")
         self.word_detail_var.set("正在获取音标与词义...")
 
         def worker():
-            info = lookup_word_info(clean_w)
+            info = lookup_word_info(target_word)
             self.root.after(0, lambda: self._show_word_info(info))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -471,6 +479,7 @@ class ReaderGUI:
         ph = info.get("phonetic", "")
         self.word_title_var.set(f"{w}    {ph}")
         self.word_detail_var.set(info.get("meaning", ""))
+   
 
     def pronounce_current_word(self):
         w = self.current_word_info.get("word")
