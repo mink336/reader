@@ -5,17 +5,12 @@ import subprocess
 import tempfile
 import threading
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, simpledialog
+from tkinter import messagebox, scrolledtext
 from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
 SECTION_URL = "https://www.thestandard.com.hk/hong-kong/"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-CONFIG_FILE = os.path.join(
-    os.environ.get("APPDATA") or tempfile.gettempdir(),
-    "hk_standard_reader_cfg.json",
-)
 
 HEADERS = {
     "User-Agent": (
@@ -37,30 +32,20 @@ NOISE_PATTERNS = [
     r"Read more",
 ]
 
+# 高频英语句法/新闻固定短语正则（优先作为整体语块加粗）
+PHRASE_PATTERNS = [
+    # 常见介词/连词固定搭配
+    r"\b(?:in accordance with|in response to|in addition to|in terms of|in favor of|in charge of|on behalf of|as a result of|due to the fact that|with regard to|according to|apart from|instead of|rather than|such as|as well as|so far|at least|at most|on average)\b",
+    # 不定式短语 (to + 动词 + 1~3个宾语词)
+    r"\bto\s+[a-z]{3,}(?:\s+(?:the|a|an|this|that|these|those|their|its|his|her|our|new|more|public|local))?(?:\s+[a-zA-Z-]{3,}){1,2}\b",
+    # 介词短语 (介词 + 限定词/形容词 + 核心名词，2~5词)
+    r"\b(?:in|on|at|for|with|by|from|into|through|during|under|over|against|between|among|across|within|without|despite|following|amid)\s+(?:the|a|an|this|that|these|those|their|its|his|her|our|more|most|some|many|several|all|both|each|every)\s+(?:[a-zA-Z-]{3,}\s+){0,2}[a-zA-Z-]{3,}\b",
+    # 动宾/修饰短语 (常见动词 + 限定词 + 名词短语)
+    r"\b(?:announced|launched|introduced|proposed|approved|urged|warned|revealed|confirmed|called for|pointed out|carried out|set up|rolled out|stepped up|cracked down on)\s+(?:the|a|an|that|new|more|strict|fresh)?\s*(?:[a-zA-Z-]{3,}\s+){0,2}[a-zA-Z-]{3,}\b",
+]
+
+_chunk_trans_cache: dict[str, str] = {}
 _word_cache: dict[str, dict] = {}
-
-
-def load_saved_api_key() -> str:
-    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if env_key:
-        return env_key
-    try:
-        if os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return str(data.get("gemini_api_key", "")).strip()
-    except Exception:
-        pass
-    return ""
-
-
-def save_api_key(api_key: str):
-    try:
-        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump({"gemini_api_key": api_key.strip()}, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
 
 
 def clean_line(text: str) -> str:
@@ -134,71 +119,44 @@ def fetch_pure_body(url: str) -> str:
     return "\n\n".join(paragraphs)
 
 
-def analyze_chunks_with_gemini(body: str, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> list[dict]:
-    """调用 Gemini API 分析文章中适合整体阅读的语块及译文，返回 [{"chunk": "...", "translation": "..."}]"""
-    prompt = (
-        "你是一位英语阅读教练。请分析下面这篇英文新闻正文，挑出最适合作为“整体阅读语块”"
-        "（如固定搭配、介词短语、动宾结构、关键从句/意群）的英文片段，并给出自然准确的中文翻译。\n"
-        "要求：\n"
-        "1. chunk 必须逐字来自原文，不要改写拼写或标点，长度通常为 2 到 8 个词。\n"
-        "2. 只返回合法 JSON 对象，格式严格为："
-        '{"chunks":[{"chunk":"原文片段","translation":"中文翻译"}]}\n'
-        "3. 不要输出 Markdown 代码块标记或多余说明。\n\n"
-        f"正文：\n{body}"
-    )
+def extract_readable_chunks_local(body: str) -> list[tuple[int, int, str]]:
+    """无需 API Key：使用本地句法短语规则识别适合整体阅读的语块区间 (start, end, text)"""
+    candidates: list[tuple[int, int, str]] = []
 
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "responseMimeType": "application/json",
-        },
-    }
+    for pat in PHRASE_PATTERNS:
+        for m in re.finditer(pat, body, flags=re.I):
+            s, e = m.start(), m.end()
+            phrase = body[s:e].strip()
+            words = phrase.split()
+            if 2 <= len(words) <= 7:
+                candidates.append((s, e, phrase))
 
-    resp = requests.post(
-        endpoint,
-        params={"key": api_key},
-        json=payload,
-        timeout=30,
-    )
-    resp.raise_for_status()
-    data = resp.json()
+    # 补充专有名词连写短语（如 2~4 个首字母大写的词组，如 Hong Kong Police Force）
+    for m in re.finditer(r"\b(?:[A-Z][a-z]+(?:\s+of|\s+for|\s+and)?\s+){1,3}[A-Z][a-z]+\b", body):
+        s, e = m.start(), m.end()
+        phrase = body[s:e].strip()
+        if 2 <= len(phrase.split()) <= 5:
+            candidates.append((s, e, phrase))
 
-    candidates = data.get("candidates") or []
-    if not candidates:
-        raise RuntimeError("Gemini 未返回候选结果")
+    # 按起始位置升序、长度降序排重，避免重叠加粗
+    candidates.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+    selected: list[tuple[int, int, str]] = []
+    last_end = -1
+    for s, e, phrase in candidates:
+        if s >= last_end:
+            selected.append((s, e, phrase))
+            last_end = e
 
-    parts = ((candidates[0].get("content") or {}).get("parts")) or []
-    raw_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
-    if not raw_text:
-        raise RuntimeError("Gemini 返回内容为空")
-
-    cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.I).strip()
-    parsed = json.loads(cleaned_json)
-    items = parsed.get("chunks") if isinstance(parsed, dict) else parsed
-    if not isinstance(items, list):
-        raise RuntimeError("Gemini 返回结构不符合预期")
-
-    result = []
-    seen = set()
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        ch = str(item.get("chunk", "")).strip()
-        tr = str(item.get("translation", "")).strip()
-        if ch and tr and ch in body and ch not in seen:
-            seen.add(ch)
-            result.append({"chunk": ch, "translation": tr})
-    return result
+    return selected
 
 
-def translate_word_zh(word: str) -> str:
-    key = word.strip().lower()
+def translate_text_free(text: str) -> str:
+    """免费多源翻译（Google gtx -> MyMemory），带缓存与超时兜底"""
+    key = re.sub(r"\s+", " ", text).strip()
     if not key:
         return ""
-    if key in _word_cache and _word_cache[key].get("zh"):
-        return _word_cache[key]["zh"]
+    if key in _chunk_trans_cache:
+        return _chunk_trans_cache[key]
 
     try:
         resp = requests.get(
@@ -210,6 +168,7 @@ def translate_word_zh(word: str) -> str:
             data = json.loads(resp.text)
             zh = "".join(item[0] for item in data[0] if item and item[0]).strip()
             if zh:
+                _chunk_trans_cache[key] = zh
                 return zh
     except Exception:
         pass
@@ -224,11 +183,12 @@ def translate_word_zh(word: str) -> str:
             data = resp.json()
             zh = (data.get("responseData") or {}).get("translatedText", "").strip()
             if zh and "MYMEMORY WARNING" not in zh.upper():
+                _chunk_trans_cache[key] = zh
                 return zh
     except Exception:
         pass
 
-    return "暂无译文"
+    return "暂无译文（网络超时或接口受限）"
 
 
 def lookup_word_info(word: str) -> dict:
@@ -270,14 +230,13 @@ def lookup_word_info(word: str) -> dict:
     except Exception:
         pass
 
-    zh = translate_word_zh(clean_w)
+    zh = translate_text_free(clean_w)
     meaning = zh if not defs else f"{zh}（{'；'.join(defs)}）"
 
     info = {
         "word": clean_w,
         "phonetic": phonetic or "/暂无音标/",
         "meaning": meaning,
-        "zh": zh,
         "audio_url": audio_url,
     }
     _word_cache[clean_w] = info
@@ -321,17 +280,15 @@ def play_pronunciation(word: str, audio_url: str = ""):
 class ReaderGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("The Standard · Hong Kong 语块分析与单词本")
+        self.root.title("The Standard · Hong Kong 语块阅读与单词本")
         self.root.geometry("1160x740")
         self.root.minsize(860, 540)
 
-        self.api_key = load_saved_api_key()
-        self.model_name = DEFAULT_GEMINI_MODEL
         self.links: list[str] = []
         self.idx = 0
         self.raw_body = ""
-        self.analyzed_chunks: list[dict] = []
-        self._bold_spans: list[tuple[str, str, str, str]] = []  # (start, end, chunk, translation)
+        self._bold_spans: list[tuple[str, str, str]] = []  # (tk_start, tk_end, chunk_text)
+        self._hover_timer = None
         self._last_hover_chunk = ""
         self.busy = False
 
@@ -355,26 +312,14 @@ class ReaderGUI:
             font=("Microsoft YaHei UI", 10),
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        tk.Button(
-            top,
-            text="API Key",
-            command=self.set_api_key,
-            bg="#e2e8f0",
-            fg="#0f172a",
-            relief=tk.FLAT,
-            padx=10,
-            pady=5,
-            font=("Microsoft YaHei UI", 9),
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
         self.btn_analyze = tk.Button(
             top,
             text="分析",
-            command=self.start_analyze_article,
+            command=self.analyze_article_local,
             bg="#1d4ed8",
             fg="#ffffff",
             relief=tk.FLAT,
-            padx=14,
+            padx=16,
             pady=5,
             font=("Microsoft YaHei UI", 9, "bold"),
         )
@@ -396,7 +341,7 @@ class ReaderGUI:
         # 悬停加粗语块时显示翻译
         trans_bar = tk.Frame(self.root, padx=12, pady=6, bg="#eff6ff")
         trans_bar.pack(fill=tk.X, padx=12, pady=(0, 6))
-        self.hover_var = tk.StringVar(value="点击「分析」加粗整体语块后，将鼠标停留在加粗语块上查看翻译")
+        self.hover_var = tk.StringVar(value="点击「分析」加粗整体语块后，将鼠标停留在加粗语块上显示翻译")
         tk.Label(
             trans_bar,
             textvariable=self.hover_var,
@@ -490,120 +435,80 @@ class ReaderGUI:
         self.btn_next.config(state=state)
         self.btn_analyze.config(state=state)
 
-    def set_api_key(self):
-        entered = simpledialog.askstring(
-            "Gemini API Key",
-            "请输入你的 Gemini API Key（将保存在本机配置中）：",
-            initialvalue=self.api_key,
-            parent=self.root,
-        )
-        if entered is not None:
-            self.api_key = entered.strip()
-            save_api_key(self.api_key)
-            self.status_var.set("已保存 Gemini API Key" if self.api_key else "已清除 Gemini API Key")
-
-    def render_article_with_bold_chunks(self):
-        if not self.raw_body:
+    def analyze_article_local(self):
+        if not self.raw_body.strip():
+            messagebox.showinfo("提示", "请先抓取一篇正文后再分析。")
             return
+
+        spans = extract_readable_chunks_local(self.raw_body)
         self.text_area.delete("1.0", tk.END)
         self._bold_spans.clear()
         self._last_hover_chunk = ""
 
-        # 在正文全文中找出所有匹配到的整体语块区间（无分隔符，直接加粗）
-        spans_to_bold: list[tuple[int, int, str, str]] = []
-        occupied = [False] * len(self.raw_body)
-
-        # 按长度降序匹配，优先匹配完整长语块
-        sorted_items = sorted(self.analyzed_chunks, key=lambda x: len(x["chunk"]), reverse=True)
-        for item in sorted_items:
-            ch = item["chunk"]
-            tr = item["translation"]
-            start_pos = 0
-            while True:
-                idx = self.raw_body.find(ch, start_pos)
-                if idx == -1:
-                    break
-                end_idx = idx + len(ch)
-                if not any(occupied[idx:end_idx]):
-                    for k in range(idx, end_idx):
-                        occupied[k] = True
-                    spans_to_bold.append((idx, end_idx, ch, tr))
-                start_pos = end_idx
-
-        spans_to_bold.sort(key=lambda x: x[0])
-
         cursor = 0
-        for s_idx, e_idx, ch, tr in spans_to_bold:
+        for s_idx, e_idx, phrase in spans:
             if s_idx > cursor:
                 self.text_area.insert(tk.END, self.raw_body[cursor:s_idx])
             tk_start = self.text_area.index(tk.END + "-1c")
             self.text_area.insert(tk.END, self.raw_body[s_idx:e_idx], "chunk_bold")
             tk_end = self.text_area.index(tk.END + "-1c")
-            self._bold_spans.append((tk_start, tk_end, ch, tr))
+            self._bold_spans.append((tk_start, tk_end, phrase))
             cursor = e_idx
 
         if cursor < len(self.raw_body):
             self.text_area.insert(tk.END, self.raw_body[cursor:])
 
-    def _find_bold_chunk_at(self, tk_idx: str) -> tuple[str, str, str, str] | None:
-        for s_i, e_i, ch, tr in self._bold_spans:
+        self.status_var.set(f"分析完成：已加粗 {len(spans)} 个整体阅读语块，鼠标悬停查看翻译")
+        self.hover_var.set("已加粗可整体阅读的语块，将鼠标停留在加粗语块上查看译文")
+
+    def _find_bold_chunk_at(self, tk_idx: str) -> tuple[str, str, str] | None:
+        for s_i, e_i, ch in self._bold_spans:
             if self.text_area.compare(tk_idx, ">=", s_i) and self.text_area.compare(tk_idx, "<=", e_i):
-                return s_i, e_i, ch, tr
+                return s_i, e_i, ch
         return None
 
     def _on_mouse_motion(self, event):
         if not self._bold_spans:
             return
-        tk_idx = self.text_area.index(f"@{event.x},{event.y}")
-        found = self._find_bold_chunk_at(tk_idx)
-        self.text_area.tag_remove("chunk_hover", "1.0", tk.END)
-        if found:
-            s_i, e_i, ch, tr = found
-            self.text_area.tag_add("chunk_hover", s_i, e_i)
-            if ch != self._last_hover_chunk:
-                self._last_hover_chunk = ch
-                self.hover_var.set(f"{ch}  →  {tr}")
+        if self._hover_timer:
+            self.root.after_cancel(self._hover_timer)
+        self._hover_timer = self.root.after(280, lambda: self._handle_hover(event.x, event.y))
 
     def _on_mouse_leave(self, _event):
+        if self._hover_timer:
+            self.root.after_cancel(self._hover_timer)
+            self._hover_timer = None
         self.text_area.tag_remove("chunk_hover", "1.0", tk.END)
 
-    def start_analyze_article(self):
-        if self.busy:
+    def _handle_hover(self, x: int, y: int):
+        tk_idx = self.text_area.index(f"@{x},{y}")
+        found = self._find_bold_chunk_at(tk_idx)
+        self.text_area.tag_remove("chunk_hover", "1.0", tk.END)
+        if not found:
             return
-        if not self.raw_body.strip():
-            messagebox.showinfo("提示", "请先抓取一篇正文后再分析。")
-            return
-        if not self.api_key:
-            self.set_api_key()
-            if not self.api_key:
-                return
 
-        self._set_busy(True)
-        self.status_var.set("正在调用 Gemini 分析整体阅读语块...")
+        s_i, e_i, ch = found
+        self.text_area.tag_add("chunk_hover", s_i, e_i)
+
+        if ch in _chunk_trans_cache:
+            self._last_hover_chunk = ch
+            self.hover_var.set(f"{ch}  →  {_chunk_trans_cache[ch]}")
+            return
+
+        if ch == self._last_hover_chunk:
+            return
+        self._last_hover_chunk = ch
+        self.hover_var.set(f"{ch}  →  正在翻译...")
 
         def worker():
-            try:
-                chunks = analyze_chunks_with_gemini(self.raw_body, self.api_key, self.model_name)
-                self.root.after(0, lambda: self._on_analyze_done(chunks, ""))
-            except Exception as exc:
-                self.root.after(0, lambda: self._on_analyze_done([], str(exc)))
+            zh = translate_text_free(ch)
+            self.root.after(0, lambda: self._apply_hover_translation(ch, zh))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_analyze_done(self, chunks: list[dict], err: str):
-        self._set_busy(False)
-        if err:
-            self.status_var.set("Gemini 分析失败")
-            messagebox.showerror("分析失败", f"调用 Gemini 接口出错：\n{err}")
-            return
-
-        self.analyzed_chunks = chunks
-        self.render_article_with_bold_chunks()
-        self.status_var.set(f"分析完成：已加粗 {len(chunks)} 个整体语块，悬停查看翻译")
-        if chunks:
-            self.hover_var.set("已加粗可整体阅读的语块，将鼠标停留在加粗语块上显示翻译")
-        else:
-            self.hover_var.set("未识别出可加粗语块，可再次点击「分析」")
+    def _apply_hover_translation(self, ch: str, zh: str):
+        if ch == self._last_hover_chunk:
+            self.hover_var.set(f"{ch}  →  {zh}")
 
     def _on_word_double_click(self, event):
         tk_idx = self.text_area.index(f"@{event.x},{event.y}")
@@ -747,7 +652,7 @@ class ReaderGUI:
                         break
 
                 if body:
-                    msg = f"第 {self.idx + 1} / {len(self.links)} 篇 · 点击「分析」识别语块，双击单词加入右侧单词本"
+                    msg = f"第 {self.idx + 1} / {len(self.links)} 篇 · 点「分析」加粗语块，双击单词加入右侧单词本"
                 else:
                     msg = "未能提取到有效正文，请稍后再试"
                 self.root.after(0, lambda: self._on_load_done(body, msg))
@@ -760,12 +665,11 @@ class ReaderGUI:
         self.status_var.set(msg)
         if body:
             self.raw_body = body
-            self.analyzed_chunks = []
             self._bold_spans.clear()
             self._last_hover_chunk = ""
             self.text_area.delete("1.0", tk.END)
             self.text_area.insert(tk.END, self.raw_body)
-            self.hover_var.set("正文已加载，点击顶部「分析」让 Gemini 标出整体阅读语块")
+            self.hover_var.set("正文已加载，点击顶部「分析」标出整体阅读语块")
         else:
             messagebox.showinfo("提示", msg)
         self._set_busy(False)
