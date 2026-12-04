@@ -25,7 +25,7 @@ jobs:
 
       - name: Build single-file executable
         run: |
-          pyinstaller --noconfirm --onefile --console --name hk_reader hk_reader.py
+          pyinstaller --noconfirm --onefile --noconsole --name hk_reader hk_reader.py
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
