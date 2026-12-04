@@ -34,15 +34,72 @@ NOISE_PATTERNS = [
 
 # 高频英语句法/新闻固定短语正则（优先作为整体语块加粗）
 PHRASE_PATTERNS = [
-    # 常见介词/连词固定搭配
-    r"\b(?:in accordance with|in response to|in addition to|in terms of|in favor of|in charge of|on behalf of|as a result of|due to the fact that|with regard to|according to|apart from|instead of|rather than|such as|as well as|so far|at least|at most|on average)\b",
-    # 不定式短语 (to + 动词 + 1~3个宾语词)
-    r"\bto\s+[a-z]{3,}(?:\s+(?:the|a|an|this|that|these|those|their|its|his|her|our|new|more|public|local))?(?:\s+[a-zA-Z-]{3,}){1,2}\b",
-    # 介词短语 (介词 + 限定词/形容词 + 核心名词，2~5词)
-    r"\b(?:in|on|at|for|with|by|from|into|through|during|under|over|against|between|among|across|within|without|despite|following|amid)\s+(?:the|a|an|this|that|these|those|their|its|his|her|our|more|most|some|many|several|all|both|each|every)\s+(?:[a-zA-Z-]{3,}\s+){0,2}[a-zA-Z-]{3,}\b",
-    # 动宾/修饰短语 (常见动词 + 限定词 + 名词短语)
-    r"\b(?:announced|launched|introduced|proposed|approved|urged|warned|revealed|confirmed|called for|pointed out|carried out|set up|rolled out|stepped up|cracked down on)\s+(?:the|a|an|that|new|more|strict|fresh)?\s*(?:[a-zA-Z-]{3,}\s+){0,2}[a-zA-Z-]{3,}\b",
+    # 1. 高频固定搭配与连词短语
+    r"\b(?:in accordance with|in response to|in addition to|in terms of|in favor of|in charge of|on behalf of|as a result of|with regard to|according to|apart from|instead of|rather than|such as|as well as|so far|at least|at most|on average|take place|play a role|make sure|keep in mind|put forward|set up|carry out|step up|roll out|crack down on|come up with|deal with|rely on|lead to|contribute to)\b",
+    # 2. 不定式短语 (to + 动词 + 后续词，最多约 7 词，遇标点停)
+    r"\bto\s+[a-zA-Z-]{2,}(?:\s+[a-zA-Z0-9'-]{1,}){1,5}",
+    # 3. 介词短语 (介词 + 2~6 个词)
+    r"\b(?:in|on|at|to|for|with|by|from|of|into|onto|over|under|after|before|between|among|around|near|about|against|across|through|during|despite|without|within)\s+(?:[a-zA-Z0-9'-]+\s+){1,5}[a-zA-Z0-9'-]+\b",
+    # 4. 助动词/情态动词/be动词 + 谓语及宾语/表语短语
+    r"\b(?:will|would|could|should|can|may|might|must|have|has|had|is|are|was|were|been)\s+(?:not\s+)?(?:[a-zA-Z-]+\s+){1,4}[a-zA-Z0-9'-]+\b",
+    # 5. 常见动词 + 名词短语 (2~5 词)
+    r"\b(?:announced|launched|introduced|proposed|approved|urged|warned|revealed|confirmed|called|pointed|noted|said|added|told|helped|boosted|cut|raised|backed|faced|built|created|provided|supported|aimed|sought)\s+(?:[a-zA-Z0-9'-]+\s+){1,4}[a-zA-Z0-9'-]+\b",
 ]
+
+
+def extract_readable_chunks_local(body: str) -> list[tuple[int, int, str]]:
+    """无需 API Key：较充分地识别适合整体阅读的语块区间 (start, end, text)"""
+    candidates: list[tuple[int, int, str]] = []
+
+    for pat in PHRASE_PATTERNS:
+        for m in re.finditer(pat, body, flags=re.I):
+            raw = m.group(0)
+            # 若匹配中意外跨过句末标点或分号，截断到标点前
+            cut = re.search(r"[.!?;:\n]", raw)
+            if cut:
+                raw = raw[: cut.start()]
+            s = m.start()
+            e = s + len(raw)
+            phrase = body[s:e].strip()
+            # 去掉首尾多余空白后的精确起止位置
+            leading_ws = len(raw) - len(raw.lstrip())
+            trailing_ws = len(raw) - len(raw.rstrip())
+            s += leading_ws
+            e -= trailing_ws
+            phrase = body[s:e]
+
+            words = phrase.split()
+            if 2 <= len(words) <= 8 and len(phrase) >= 6:
+                candidates.append((s, e, phrase))
+
+    # 补充专有名词短语（2~5 个词）
+    for m in re.finditer(r"\b(?:[A-Z][a-zA-Z'-]*(?:\s+(?:of|for|and|the|in|on|to))?\s+){1,4}[A-Z][a-zA-Z'-]*\b", body):
+        s, e = m.start(), m.end()
+        phrase = body[s:e].strip()
+        if 2 <= len(phrase.split()) <= 6:
+            candidates.append((s, e, phrase))
+
+    # 补充一般名词词组（形容词/限定词 + 1~3 个修饰词 + 名词，2~4 词）
+    for m in re.finditer(
+        r"\b(?:the|a|an|this|that|these|those|their|its|his|her|our|new|more|most|some|many|several|high|low|major|key|local|global|public|private|economic|social|financial)\s+(?:[a-zA-Z-]+\s+){1,2}[a-zA-Z-]{2,}\b",
+        body,
+        flags=re.I,
+    ):
+        s, e = m.start(), m.end()
+        phrase = body[s:e].strip()
+        if 2 <= len(phrase.split()) <= 4:
+            candidates.append((s, e, phrase))
+
+    # 按起始位置升序、长度降序排重，避免重叠加粗
+    candidates.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+    selected: list[tuple[int, int, str]] = []
+    last_end = -1
+    for s, e, phrase in candidates:
+        if s >= last_end:
+            selected.append((s, e, phrase))
+            last_end = e
+
+    return selected
 
 _chunk_trans_cache: dict[str, str] = {}
 _word_cache: dict[str, dict] = {}
@@ -119,35 +176,6 @@ def fetch_pure_body(url: str) -> str:
     return "\n\n".join(paragraphs)
 
 
-def extract_readable_chunks_local(body: str) -> list[tuple[int, int, str]]:
-    """无需 API Key：使用本地句法短语规则识别适合整体阅读的语块区间 (start, end, text)"""
-    candidates: list[tuple[int, int, str]] = []
-
-    for pat in PHRASE_PATTERNS:
-        for m in re.finditer(pat, body, flags=re.I):
-            s, e = m.start(), m.end()
-            phrase = body[s:e].strip()
-            words = phrase.split()
-            if 2 <= len(words) <= 7:
-                candidates.append((s, e, phrase))
-
-    # 补充专有名词连写短语（如 2~4 个首字母大写的词组，如 Hong Kong Police Force）
-    for m in re.finditer(r"\b(?:[A-Z][a-z]+(?:\s+of|\s+for|\s+and)?\s+){1,3}[A-Z][a-z]+\b", body):
-        s, e = m.start(), m.end()
-        phrase = body[s:e].strip()
-        if 2 <= len(phrase.split()) <= 5:
-            candidates.append((s, e, phrase))
-
-    # 按起始位置升序、长度降序排重，避免重叠加粗
-    candidates.sort(key=lambda x: (x[0], -(x[1] - x[0])))
-    selected: list[tuple[int, int, str]] = []
-    last_end = -1
-    for s, e, phrase in candidates:
-        if s >= last_end:
-            selected.append((s, e, phrase))
-            last_end = e
-
-    return selected
 
 
 def translate_text_free(text: str) -> str:
