@@ -1,5 +1,8 @@
 import json
+import os
 import re
+import subprocess
+import tempfile
 import threading
 import tkinter as tk
 from tkinter import messagebox, scrolledtext
@@ -7,7 +10,7 @@ from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
-SECTION_URL = "https://www.thestandard.com.hk/hong-kong/"
+SECTION_URL = "https://www.thestandard.com.hk/section-news-list/section/hong-kong/"
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -35,7 +38,7 @@ CHUNK_TRIGGERS = {
     "into", "onto", "after", "before", "since", "although", "though",
 }
 
-_chunk_cache: dict[str, str] = {}
+_trans_cache: dict[str, str] = {}
 _word_cache: dict[str, dict] = {}
 
 
@@ -68,14 +71,15 @@ def get_hk_links() -> list[str]:
         full_url = urljoin(SECTION_URL, raw_href)
         if "thestandard.com.hk" not in full_url:
             continue
-        if not re.search(r"/(section-news-list|hong-kong|china|world|business|lifestyle|sport|opinion|video)/?$", full_url, re.I):
-            if re.search(r"\.(jpg|jpeg|png|gif|webp|pdf|css|js|xml)$", full_url, re.I):
-                continue
-            path = full_url.split("thestandard.com.hk", 1)[-1]
-            if re.search(r"/\d+", path) or path.count("/") >= 3:
-                if full_url not in seen:
-                    seen.add(full_url)
-                    links.append(full_url)
+        if re.search(r"/(section-news-list|hong-kong|china|world|business|lifestyle|sport|opinion|video)/?$", full_url, re.I):
+            continue
+        if re.search(r"\.(jpg|jpeg|png|gif|webp|pdf|css|js|xml)$", full_url, re.I):
+            continue
+        path = full_url.split("thestandard.com.hk", 1)[-1]
+        if re.search(r"/\d+", path) or path.count("/") >= 3:
+            if full_url not in seen:
+                seen.add(full_url)
+                links.append(full_url)
     return links[:20]
 
 
@@ -127,15 +131,19 @@ def split_paragraph_chunks(paragraph: str) -> list[str]:
     return chunks
 
 
-def translate_chunk_text(text: str) -> str:
-    """多源翻译语块（Google gtx -> MyMemory），带缓存与超时兜底"""
-    key = re.sub(r"\s+", " ", text.replace("|", " ")).strip()
+def format_chunked_text(body: str, use_sep: bool = True) -> str:
+    paras = [p.strip() for p in body.split("\n\n") if p.strip()]
+    sep = " | " if use_sep else "  "
+    return "\n\n".join(sep.join(split_paragraph_chunks(p)) for p in paras)
+
+
+def translate_word_zh(word: str) -> str:
+    key = word.strip().lower()
     if not key:
         return ""
-    if key in _chunk_cache:
-        return _chunk_cache[key]
+    if key in _trans_cache:
+        return _trans_cache[key]
 
-    # 1. Google 翻译接口
     try:
         resp = requests.get(
             "https://translate.googleapis.com/translate_a/single",
@@ -146,12 +154,11 @@ def translate_chunk_text(text: str) -> str:
             data = json.loads(resp.text)
             zh = "".join(item[0] for item in data[0] if item and item[0]).strip()
             if zh:
-                _chunk_cache[key] = zh
+                _trans_cache[key] = zh
                 return zh
     except Exception:
         pass
 
-    # 2. 备用翻译接口（MyMemory）
     try:
         resp = requests.get(
             "https://api.mymemory.translated.net/get",
@@ -162,23 +169,24 @@ def translate_chunk_text(text: str) -> str:
             data = resp.json()
             zh = (data.get("responseData") or {}).get("translatedText", "").strip()
             if zh and "MYMEMORY WARNING" not in zh.upper():
-                _chunk_cache[key] = zh
+                _trans_cache[key] = zh
                 return zh
     except Exception:
         pass
 
-    return "当前网络无法获取译文（请检查网络连接或稍后再试）"
+    return "暂无译文"
+
 
 def lookup_word_info(word: str) -> dict:
     clean_w = re.sub(r"^[^a-zA-Z-]+|[^a-zA-Z-]+$", "", word).lower()
     if not clean_w:
-        return {"word": word, "phonetic": "", "meaning": "未识别到有效英文单词", "audio_url": ""}
+        return {"word": word, "phonetic": "", "meaning": "", "audio_url": ""}
     if clean_w in _word_cache:
         return _word_cache[clean_w]
 
     phonetic = ""
     audio_url = ""
-    en_defs = []
+    defs = []
 
     try:
         resp = requests.get(
@@ -197,46 +205,79 @@ def lookup_word_info(word: str) -> dict:
                         audio_url = p_item["audio"]
                 for m_item in entry.get("meanings") or []:
                     part = m_item.get("partOfSpeech", "")
-                    for d_item in (m_item.get("definitions") or [])[:2]:
+                    for d_item in (m_item.get("definitions") or [])[:1]:
                         defn = d_item.get("definition", "").strip()
                         if defn:
-                            en_defs.append(f"[{part}] {defn}" if part else defn)
-                        if len(en_defs) >= 2:
+                            defs.append(f"{part}. {defn}" if part else defn)
+                        if len(defs) >= 2:
                             break
-                    if len(en_defs) >= 2:
+                    if len(defs) >= 2:
                         break
     except Exception:
         pass
 
-    zh_meaning = translate_chunk_text(clean_w)
-    parts = [f"中文：{zh_meaning}"]
-    if en_defs:
-        parts.append("英释：" + "；".join(en_defs))
+    zh = translate_word_zh(clean_w)
+    meaning = zh
+    if defs:
+        meaning = f"{zh}（{'；'.join(defs)}）"
 
     info = {
         "word": clean_w,
         "phonetic": phonetic or "/暂无音标/",
-        "meaning": "  |  ".join(parts),
+        "meaning": meaning,
         "audio_url": audio_url,
     }
     _word_cache[clean_w] = info
     return info
 
 
+def play_pronunciation(word: str, audio_url: str = ""):
+    if not word:
+        return
+
+    def worker():
+        try:
+            ps_cmd = (
+                f"Add-Type -AssemblyName System.Speech; "
+                f"$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                f"$s.Speak('{word}')"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
+        except Exception:
+            pass
+
+        url = audio_url or f"https://dict.youdao.com/dictvoice?audio={word}&type=2"
+        try:
+            r = requests.get(url, timeout=5)
+            if r.ok and r.content:
+                tmp_path = os.path.join(tempfile.gettempdir(), f"hk_word_{word}.mp3")
+                with open(tmp_path, "wb") as f:
+                    f.write(r.content)
+                os.startfile(tmp_path)
+        except Exception:
+            pass
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 class ReaderGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("The Standard · Hong Kong 语块与单词训练器")
-        self.root.geometry("960x720")
-        self.root.minsize(760, 540)
+        self.root.title("The Standard · Hong Kong 阅读与单词本")
+        self.root.geometry("1120x720")
+        self.root.minsize(820, 520)
 
         self.links: list[str] = []
         self.idx = 0
         self.raw_body = ""
         self.busy = False
-        self._hover_timer = None
-        self._last_hover_chunk = ""
-        self._chunk_spans: list[tuple[str, str, str]] = []  # (start_idx, end_idx, chunk_text)
+        self.vocab_items: list[dict] = []
+        self._vocab_set: set[str] = set()
 
         self._build_ui()
         self.start_load_article(is_next=False)
@@ -258,7 +299,7 @@ class ReaderGUI:
         self.sep_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             top,
-            text="显示语块分隔符 (|)",
+            text="语块分隔符 (|)",
             variable=self.sep_var,
             command=self.refresh_display,
             bg="#f8fafc",
@@ -278,24 +319,13 @@ class ReaderGUI:
         )
         self.btn_next.pack(side=tk.LEFT)
 
-        # 语块悬停翻译提示条
-        hover_bar = tk.Frame(self.root, padx=12, pady=6, bg="#eff6ff")
-        hover_bar.pack(fill=tk.X, padx=12, pady=(0, 6))
-        self.hover_var = tk.StringVar(value="语块翻译：将鼠标停留在任意语块上自动显示译文")
-        tk.Label(
-            hover_bar,
-            textvariable=self.hover_var,
-            anchor="w",
-            justify=tk.LEFT,
-            wraplength=900,
-            bg="#eff6ff",
-            fg="#1e3a8a",
-            font=("Microsoft YaHei UI", 10),
-        ).pack(fill=tk.X)
+        # 主体左右分栏：左侧正文，右侧单词本
+        main_pane = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, sashwidth=6, bg="#e2e8f0")
+        main_pane.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
 
-        # 正文与语块显示区
+        left_frame = tk.Frame(main_pane, bg="#ffffff")
         self.text_area = scrolledtext.ScrolledText(
-            self.root,
+            left_frame,
             wrap=tk.WORD,
             font=("Segoe UI", 12),
             padx=16,
@@ -306,71 +336,60 @@ class ReaderGUI:
             bg="#ffffff",
             fg="#0f172a",
             relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground="#e2e8f0",
         )
-        self.text_area.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
-        self.text_area.tag_configure("word_hi", background="#fde047", foreground="#0f172a")
-        self.text_area.tag_configure("chunk_hi", background="#e0f2fe")
+        self.text_area.pack(fill=tk.BOTH, expand=True)
+        self.text_area.bind("<Double-Button-1>", self._on_word_double_click)
+        main_pane.add(left_frame, stretch="always", minsize=460)
 
-        # 双击单词高亮与词义读音区
-        word_frame = tk.LabelFrame(
-            self.root,
-            text=" 双击单词高亮 · 词义与读音 ",
-            padx=12,
-            pady=8,
-            bg="#f8fafc",
-            fg="#334155",
-            font=("Microsoft YaHei UI", 9),
-        )
-        word_frame.pack(fill=tk.X, padx=12, pady=(0, 12))
+        right_frame = tk.Frame(main_pane, bg="#f8fafc", width=360)
+        right_header = tk.Frame(right_frame, bg="#f8fafc", padx=10, pady=8)
+        right_header.pack(fill=tk.X)
 
-        header_row = tk.Frame(word_frame, bg="#f8fafc")
-        header_row.pack(fill=tk.X, pady=(0, 4))
-
-        self.word_title_var = tk.StringVar(value="尚未双击单词")
+        self.vocab_title_var = tk.StringVar(value="单词本（双击正文单词加入）")
         tk.Label(
-            header_row,
-            textvariable=self.word_title_var,
+            right_header,
+            textvariable=self.vocab_title_var,
             anchor="w",
             bg="#f8fafc",
             fg="#0f172a",
             font=("Microsoft YaHei UI", 10, "bold"),
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        self.btn_pronounce = tk.Button(
-            header_row,
-            text="🔊 朗读读音",
-            command=self.pronounce_current_word,
+        tk.Button(
+            right_header,
+            text="清空",
+            command=self.clear_vocab,
             bg="#e2e8f0",
-            fg="#0f172a",
+            fg="#334155",
             relief=tk.FLAT,
-            padx=10,
+            padx=8,
             pady=2,
-            font=("Microsoft YaHei UI", 9),
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.RIGHT)
+
+        # 可滚动单词卡片列表容器
+        canvas_wrap = tk.Frame(right_frame, bg="#f8fafc")
+        canvas_wrap.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+
+        self.vocab_canvas = tk.Canvas(canvas_wrap, bg="#f8fafc", highlightthickness=0)
+        scrollbar = tk.Scrollbar(canvas_wrap, orient=tk.VERTICAL, command=self.vocab_canvas.yview)
+        self.vocab_list_frame = tk.Frame(self.vocab_canvas, bg="#f8fafc")
+
+        self.vocab_list_frame.bind(
+            "<Configure>",
+            lambda _e: self.vocab_canvas.configure(scrollregion=self.vocab_canvas.bbox("all")),
         )
-        self.btn_pronounce.pack(side=tk.RIGHT)
+        self._canvas_win = self.vocab_canvas.create_window((0, 0), window=self.vocab_list_frame, anchor="nw")
+        self.vocab_canvas.bind(
+            "<Configure>",
+            lambda e: self.vocab_canvas.itemconfig(self._canvas_win, width=e.width),
+        )
+        self.vocab_canvas.configure(yscrollcommand=scrollbar.set)
 
-        self.word_detail_var = tk.StringVar(value="双击正文中的任意英文单词，将高亮显示该词并展示音标与释义。")
-        tk.Label(
-            word_frame,
-            textvariable=self.word_detail_var,
-            anchor="w",
-            justify=tk.LEFT,
-            wraplength=900,
-            bg="#ffffff",
-            fg="#1e293b",
-            padx=10,
-            pady=8,
-            font=("Microsoft YaHei UI", 10),
-        ).pack(fill=tk.X)
+        self.vocab_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.current_word_info: dict = {}
-
-        # 事件绑定：鼠标移动触发语块悬停翻译、双击单词高亮查词
-        self.text_area.bind("<Motion>", self._on_mouse_motion)
-        self.text_area.bind("<Leave>", self._on_mouse_leave)
-        self.text_area.bind("<Double-Button-1>", self._on_word_double_click)
+        main_pane.add(right_frame, stretch="never", minsize=300)
 
     def _set_busy(self, busy: bool):
         self.busy = busy
@@ -380,67 +399,8 @@ class ReaderGUI:
         if not self.raw_body:
             return
         self.text_area.delete("1.0", tk.END)
-        self._chunk_spans.clear()
-        self._last_hover_chunk = ""
+        self.text_area.insert(tk.END, format_chunked_text(self.raw_body, use_sep=self.sep_var.get()))
 
-        paras = [p.strip() for p in self.raw_body.split("\n\n") if p.strip()]
-        sep = " | " if self.sep_var.get() else "  "
-
-        for p_i, para in enumerate(paras):
-            chunks = split_paragraph_chunks(para)
-            for c_i, ch in enumerate(chunks):
-                start_idx = self.text_area.index(tk.END + "-1c")
-                self.text_area.insert(tk.END, ch)
-                end_idx = self.text_area.index(tk.END + "-1c")
-                self._chunk_spans.append((start_idx, end_idx, ch))
-                if c_i < len(chunks) - 1:
-                    self.text_area.insert(tk.END, sep)
-            if p_i < len(paras) - 1:
-                self.text_area.insert(tk.END, "\n\n")
-
-    def _find_chunk_at_index(self, tk_idx: str) -> tuple[str, str, str] | None:
-        for start_i, end_i, ch in self._chunk_spans:
-            if self.text_area.compare(tk_idx, ">=", start_i) and self.text_area.compare(tk_idx, "<=", end_i):
-                return start_i, end_i, ch
-        return None
-
-    def _on_mouse_motion(self, event):
-        if self._hover_timer:
-            self.root.after_cancel(self._hover_timer)
-        self._hover_timer = self.root.after(350, lambda: self._trigger_hover_translate(event.x, event.y))
-
-    def _on_mouse_leave(self, _event):
-        if self._hover_timer:
-            self.root.after_cancel(self._hover_timer)
-            self._hover_timer = None
-        self.text_area.tag_remove("chunk_hi", "1.0", tk.END)
-
-    def _trigger_hover_translate(self, x: int, y: int):
-        if not self.raw_body:
-            return
-        tk_idx = self.text_area.index(f"@{x},{y}")
-        found = self._find_chunk_at_index(tk_idx)
-        self.text_area.tag_remove("chunk_hi", "1.0", tk.END)
-        if not found:
-            return
-        start_i, end_i, chunk_txt = found
-        self.text_area.tag_add("chunk_hi", start_i, end_i)
-
-        if chunk_txt == self._last_hover_chunk:
-            return
-        self._last_hover_chunk = chunk_txt
-        self.hover_var.set(f"语块：{chunk_txt}\n译文：正在翻译...")
-
-        def worker():
-            zh = translate_chunk_text(chunk_txt)
-            self.root.after(0, lambda: self._apply_hover_result(chunk_txt, zh))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _apply_hover_result(self, chunk_txt: str, zh: str):
-        if chunk_txt == self._last_hover_chunk:
-            self.hover_var.set(f"语块：{chunk_txt}\n译文：{zh}")
-            
     def _on_word_double_click(self, event):
         tk_idx = self.text_area.index(f"@{event.x},{event.y}")
         line_num, col_str = tk_idx.split(".")
@@ -448,78 +408,110 @@ class ReaderGUI:
         line_text = self.text_area.get(f"{line_num}.0", f"{line_num}.end")
 
         target_word = ""
-        start_col = None
-        end_col = None
         for m in re.finditer(r"[A-Za-z]+(?:-[A-Za-z]+)*", line_text):
             if m.start() <= col <= m.end():
-                target_word = m.group(0)
-                start_col, end_col = m.start(), m.end()
+                target_word = m.group(0).lower()
                 break
 
         if not target_word:
-            self.word_title_var.set("未选中英文单词")
-            self.word_detail_var.set("请双击英文字母位置（避开分隔符 | 或纯标点）。")
             return
 
-        self.text_area.tag_remove("word_hi", "1.0", tk.END)
-        self.text_area.tag_add("word_hi", f"{line_num}.{start_col}", f"{line_num}.{end_col}")
+        if target_word in self._vocab_set:
+            # 已在单词本中，直接朗读一次方便听音
+            existing = next((x for x in self.vocab_items if x["word"] == target_word), None)
+            if existing:
+                play_pronunciation(existing["word"], existing.get("audio_url", ""))
+            return
 
-        self.word_title_var.set(f"{target_word}  （查询中...）")
-        self.word_detail_var.set("正在获取音标与词义...")
+        self._vocab_set.add(target_word)
+        placeholder = {
+            "word": target_word,
+            "phonetic": "查询中...",
+            "meaning": "正在获取词义...",
+            "audio_url": "",
+        }
+        self.vocab_items.insert(0, placeholder)
+        self._render_vocab_list()
 
         def worker():
             info = lookup_word_info(target_word)
-            self.root.after(0, lambda: self._show_word_info(info))
+            self.root.after(0, lambda: self._update_vocab_entry(info))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _show_word_info(self, info: dict):
-        self.current_word_info = info
+    def _update_vocab_entry(self, info: dict):
         w = info.get("word", "")
-        ph = info.get("phonetic", "")
-        self.word_title_var.set(f"{w}    {ph}")
-        self.word_detail_var.set(info.get("meaning", ""))
-   
+        for item in self.vocab_items:
+            if item["word"] == w:
+                item.update(info)
+                break
+        self._render_vocab_list()
 
-    def pronounce_current_word(self):
-        w = self.current_word_info.get("word")
-        if not w:
-            return
+    def _render_vocab_list(self):
+        for child in self.vocab_list_frame.winfo_children():
+            child.destroy()
 
-        def worker():
-            # 优先使用 Windows PowerShell 系统语音朗读
-            try:
-                import subprocess
-                ps_cmd = (
-                    f"Add-Type -AssemblyName System.Speech; "
-                    f"$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                    f"$s.Speak('{w}')"
-                )
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", ps_cmd],
-                    timeout=8,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                return
-            except Exception:
-                pass
+        self.vocab_title_var.set(f"单词本（{len(self.vocab_items)} 词）")
 
-            # 备选：下载音频流并用系统播放器/内存缓冲播放
-            audio_url = self.current_word_info.get("audio_url") or (
-                f"https://dict.youdao.com/dictvoice?audio={w}&type=2"
+        for item in self.vocab_items:
+            card = tk.Frame(
+                self.vocab_list_frame,
+                bg="#ffffff",
+                padx=10,
+                pady=8,
+                highlightbackground="#e2e8f0",
+                highlightthickness=1,
             )
-            try:
-                r = requests.get(audio_url, timeout=5)
-                if r.ok and r.content:
-                    import tempfile, os
-                    tmp_path = os.path.join(tempfile.gettempdir(), f"hk_word_{w}.mp3")
-                    with open(tmp_path, "wb") as f:
-                        f.write(r.content)
-                    os.startfile(tmp_path)
-            except Exception:
-                pass
+            card.pack(fill=tk.X, pady=(0, 8))
 
-        threading.Thread(target=worker, daemon=True).start()
+            top_row = tk.Frame(card, bg="#ffffff")
+            top_row.pack(fill=tk.X)
+
+            tk.Label(
+                top_row,
+                text=item["word"],
+                bg="#ffffff",
+                fg="#0f172a",
+                font=("Segoe UI", 11, "bold"),
+            ).pack(side=tk.LEFT)
+
+            tk.Label(
+                top_row,
+                text=f"  {item.get('phonetic', '')}",
+                bg="#ffffff",
+                fg="#64748b",
+                font=("Segoe UI", 9),
+            ).pack(side=tk.LEFT)
+
+            w_copy = item["word"]
+            url_copy = item.get("audio_url", "")
+            tk.Button(
+                top_row,
+                text="🔊 读音",
+                command=lambda w=w_copy, u=url_copy: play_pronunciation(w, u),
+                bg="#eff6ff",
+                fg="#1d4ed8",
+                relief=tk.FLAT,
+                padx=8,
+                pady=2,
+                font=("Microsoft YaHei UI", 8, "bold"),
+            ).pack(side=tk.RIGHT)
+
+            tk.Label(
+                card,
+                text=item.get("meaning", ""),
+                anchor="w",
+                justify=tk.LEFT,
+                wraplength=290,
+                bg="#ffffff",
+                fg="#334155",
+                font=("Microsoft YaHei UI", 9),
+            ).pack(fill=tk.X, pady=(4, 0))
+
+    def clear_vocab(self):
+        self.vocab_items.clear()
+        self._vocab_set.clear()
+        self._render_vocab_list()
 
     def start_load_article(self, is_next: bool):
         if self.busy:
@@ -552,7 +544,7 @@ class ReaderGUI:
                         break
 
                 if body:
-                    msg = f"第 {self.idx + 1} / {len(self.links)} 篇 · 鼠标悬停语块译文 · 双击单词查词义读音"
+                    msg = f"第 {self.idx + 1} / {len(self.links)} 篇 · 双击单词加入右侧单词本"
                 else:
                     msg = "未能提取到有效正文，请稍后再试"
                 self.root.after(0, lambda: self._on_load_done(body, msg))
@@ -566,9 +558,6 @@ class ReaderGUI:
         if body:
             self.raw_body = body
             self.refresh_display()
-            self.hover_var.set("语块翻译：将鼠标停留在任意语块上自动显示译文")
-            self.word_title_var.set("尚未双击单词")
-            self.word_detail_var.set("双击正文中的任意英文单词，将高亮显示该词并展示音标与释义。")
         else:
             messagebox.showinfo("提示", msg)
         self._set_busy(False)
