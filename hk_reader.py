@@ -3,7 +3,7 @@ from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
-SECTION_URL = "https://www.thestandard.com.hk/hong-kong/"
+SECTION_URL = "https://www.thestandard.com.hk/section-news-list/section/hong-kong/"
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -24,9 +24,18 @@ NOISE_PATTERNS = [
     r"Read more",
 ]
 
+# 常见语块切分触发词（介词、连词、关系词等）
+CHUNK_TRIGGERS = {
+    "in", "on", "at", "to", "for", "with", "by", "from", "of",
+    "and", "but", "or", "so", "because", "when", "while", "which",
+    "that", "who", "whom", "whose", "as", "rather", "without", "through",
+    "into", "onto", "after", "before", "since", "although", "though"
+}
+
+_trans_cache: dict[str, str] = {}
+
 
 def clean_line(text: str) -> str:
-    # 去除网址、多余空白和标点前空格
     text = re.sub(r"https?://\S+|www\.\S+", "", text)
     text = re.sub(r"\s+", " ", text)
     text = re.sub(r"\s+([,.;:!?])", r"\1", text)
@@ -88,6 +97,100 @@ def fetch_pure_body(url: str) -> str:
     return "\n\n".join(paragraphs)
 
 
+def split_into_chunks(paragraph: str) -> list[str]:
+    """将单段英文切分为意群语块"""
+    words = paragraph.strip().split()
+    chunks = []
+    cur = []
+
+    for i, w in enumerate(words):
+        low = re.sub(r"[^a-zA-Z-]", "", w).lower()
+        if i > 0 and len(cur) >= 2 and low in CHUNK_TRIGGERS:
+            chunks.append(" ".join(cur))
+            cur = [w]
+        else:
+            cur.append(w)
+
+        if re.search(r"[,.;:!?—]$", w) and cur:
+            chunks.append(" ".join(cur))
+            cur = []
+
+    if cur:
+        chunks.append(" ".join(cur))
+    return chunks
+
+
+def translate_chunk(chunk: str) -> str:
+    """翻译单个语块（带缓存与兜底）"""
+    key = chunk.strip()
+    if not key:
+        return ""
+    if key in _trans_cache:
+        return _trans_cache[key]
+
+    try:
+        resp = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": "en", "tl": "zh-CN", "dt": "t", "q": key},
+            timeout=6,
+        )
+        if resp.ok:
+            data = resp.json()
+            zh = "".join(item[0] for item in data[0] if item and item[0]).strip()
+            if zh:
+                _trans_cache[key] = zh
+                return zh
+    except Exception:
+        pass
+
+    return "（暂无法翻译，请检查网络）"
+
+
+def display_chunked_article(body: str):
+    """展示语块切分后的全文"""
+    paragraphs = [p.strip() for p in body.split("\n\n") if p.strip()]
+    all_chunks = []
+
+    print("\n================ 语块切分阅读 ================\n")
+    for p_idx, para in enumerate(paragraphs, start=1):
+        chunks = split_into_chunks(para)
+        print(f"[段落 {p_idx}] " + " | ".join(chunks) + "\n")
+        for c in chunks:
+            all_chunks.append(c)
+
+    print("==============================================")
+    return all_chunks
+
+
+def interactive_translate_loop(chunks: list[str]):
+    """按编号翻译指定语块，或直接回车进入下一篇"""
+    while True:
+        cmd = input(
+            f"\n输入语块编号 (1-{len(chunks)}) 翻译 | [all] 逐段对照翻译 | [Enter] 下一篇 | [q] 退出: "
+        ).strip().lower()
+
+        if cmd == "":
+            return "next"
+        if cmd == "q":
+            return "quit"
+        if cmd == "all":
+            print("\n--- 逐语块对照翻译 ---")
+            for idx, ch in enumerate(chunks, start=1):
+                zh = translate_chunk(ch)
+                print(f"{idx:02d}. {ch}\n    -> {zh}")
+            print("----------------------")
+        elif cmd.isdigit():
+            num = int(cmd)
+            if 1 <= num <= len(chunks):
+                ch = chunks[num - 1]
+                zh = translate_chunk(ch)
+                print(f"\n[{num}] {ch}\n译文：{zh}")
+            else:
+                print(f"编号超出范围，请输入 1 到 {len(chunks)} 之间的数字。")
+        else:
+            print("无效指令，请输入数字编号、all、回车或 q。")
+
+
 def main():
     try:
         links = get_hk_links()
@@ -96,7 +199,7 @@ def main():
         return
 
     if not links:
-        print("未找到可用文章链接（可能触发了站点访问校验）。")
+        print("未找到可用文章链接。")
         return
 
     idx = 0
@@ -110,23 +213,14 @@ def main():
             body = ""
 
         if not body:
-            print("未能提取到有效正文（可能被拦截），自动尝试下一篇...")
+            print("未能提取到有效正文，自动尝试下一篇...")
             idx += 1
             continue
 
-        print("\n" + body + "\n")
-        cmd = input("[Enter] 抓取下一篇 | [s] 保存为txt | [q] 退出: ").strip().lower()
-        if cmd == "q":
+        chunks = display_chunked_article(body)
+        action = interactive_translate_loop(chunks)
+        if action == "quit":
             break
-        elif cmd == "s":
-            filename = f"hk_article_{idx + 1}.txt"
-            with open(filename, "w", encoding="utf-8") as f:
-                f.write(body)
-            print(f"已保存到 {filename}")
-            next_cmd = input("继续下一篇？[Enter] 继续 | [q] 退出: ").strip().lower()
-            if next_cmd == "q":
-                break
-
         idx += 1
 
     print("已结束。")
