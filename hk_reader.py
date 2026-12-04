@@ -7,7 +7,7 @@ from tkinter import messagebox, scrolledtext
 import requests
 from bs4 import BeautifulSoup
 
-SECTION_URL = "https://www.thestandard.com.hk/section-news-list/section/hong-kong/"
+SECTION_URL = "https://www.thestandard.com.hk/hong-kong/"
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
