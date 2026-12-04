@@ -327,7 +327,7 @@ class ReaderGUI:
             self.refresh_display()
             self.trans_box.delete("1.0", tk.END)
         else:
-            messagebox.提示("提示", msg)
+            messagebox.showinfo("提示", msg)
         self._set_busy(False)
 
     def _get_target_phrase(self) -> str:
