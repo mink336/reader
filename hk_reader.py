@@ -10,7 +10,7 @@ from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
-SECTION_URL = "https://www.thestandard.com.hk/section-news-list/section/hong-kong/"
+SECTION_URL = "https://www.thestandard.com.hk/hong-kong/"
 
 APP_DATA_DIR = os.path.join(
     os.environ.get("APPDATA") or tempfile.gettempdir(),
