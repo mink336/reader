@@ -303,7 +303,7 @@ class ReaderGUI:
         self.raw_body = ""
         self._bold_spans: list[tuple[str, str, str]] = []  # (tk_start, tk_end, chunk_text)
         self._hover_timer = None
-        self._last_hover_target = ""
+        self._last_hover_chunk = ""
         self.busy = False
 
         self.vocab_items: list[dict] = []
@@ -352,10 +352,10 @@ class ReaderGUI:
         )
         self.btn_next.pack(side=tk.LEFT)
 
-        # 悬停加粗块时显示翻译
+        # 悬停加粗块时仅显示该加粗语块的翻译
         trans_bar = tk.Frame(self.root, padx=12, pady=6, bg="#eff6ff")
         trans_bar.pack(fill=tk.X, padx=12, pady=(0, 6))
-        self.hover_var = tk.StringVar(value="点击「分析」后虚词保持不加粗、其余加粗，鼠标停留在加粗位置查看翻译")
+        self.hover_var = tk.StringVar(value="点击「分析」后虚词保持不加粗、其余加粗，鼠标停留在加粗语块上查看该语块翻译")
         tk.Label(
             trans_bar,
             textvariable=self.hover_var,
@@ -457,7 +457,7 @@ class ReaderGUI:
         spans = extract_readable_chunks_local(self.raw_body)
         self.text_area.delete("1.0", tk.END)
         self._bold_spans.clear()
-        self._last_hover_target = ""
+        self._last_hover_chunk = ""
 
         cursor = 0
         for s_idx, e_idx, phrase in spans:
@@ -472,28 +472,14 @@ class ReaderGUI:
         if cursor < len(self.raw_body):
             self.text_area.insert(tk.END, self.raw_body[cursor:])
 
-        self.status_var.set(f"分析完成：虚词保持常规，已加粗 {len(spans)} 个实词块，悬停查看翻译")
-        self.hover_var.set("虚词不加粗、其余已加粗，鼠标停留在加粗位置上查看对应小句/意群译文")
+        self.status_var.set(f"分析完成：虚词保持常规，已加粗 {len(spans)} 个加粗块，悬停查看该块翻译")
+        self.hover_var.set("虚词不加粗、其余已加粗，鼠标停留在加粗块上仅翻译该加粗块")
 
     def _find_bold_chunk_at(self, tk_idx: str) -> tuple[str, str, str] | None:
         for s_i, e_i, ch in self._bold_spans:
             if self.text_area.compare(tk_idx, ">=", s_i) and self.text_area.compare(tk_idx, "<=", e_i):
                 return s_i, e_i, ch
         return None
-
-    def _get_hover_context(self, tk_idx: str, fallback_word: str) -> str:
-        line_num = int(tk_idx.split(".")[0])
-        line_text = self.text_area.get(f"{line_num}.0", f"{line_num}.end")
-        if not line_text.strip():
-            return fallback_word
-        col = int(tk_idx.split(".")[1])
-        pos = 0
-        for seg in re.split(r"(?<=[.!?;:])\s+", line_text):
-            next_pos = pos + len(seg) + 1
-            if pos <= col <= next_pos:
-                return seg.strip() or fallback_word
-            pos = next_pos
-        return fallback_word
 
     def _on_mouse_motion(self, event):
         if not self._bold_spans:
@@ -518,26 +504,25 @@ class ReaderGUI:
         s_i, e_i, ch = found
         self.text_area.tag_add("chunk_hover", s_i, e_i)
 
-        target_text = self._get_hover_context(tk_idx, ch)
-        if target_text in _chunk_trans_cache:
-            self._last_hover_target = target_text
-            self.hover_var.set(f"{target_text}  →  {_chunk_trans_cache[target_text]}")
+        if ch in _chunk_trans_cache:
+            self._last_hover_chunk = ch
+            self.hover_var.set(f"{ch}  →  {_chunk_trans_cache[ch]}")
             return
 
-        if target_text == self._last_hover_target:
+        if ch == self._last_hover_chunk:
             return
-        self._last_hover_target = target_text
-        self.hover_var.set(f"{target_text}  →  正在翻译...")
+        self._last_hover_chunk = ch
+        self.hover_var.set(f"{ch}  →  正在翻译...")
 
         def worker():
-            zh = translate_text_free(target_text)
-            self.root.after(0, lambda: self._apply_hover_translation(target_text, zh))
+            zh = translate_text_free(ch)
+            self.root.after(0, lambda: self._apply_hover_translation(ch, zh))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_hover_translation(self, target_text: str, zh: str):
-        if target_text == self._last_hover_target:
-            self.hover_var.set(f"{target_text}  →  {zh}")
+    def _apply_hover_translation(self, ch: str, zh: str):
+        if ch == self._last_hover_chunk:
+            self.hover_var.set(f"{ch}  →  {zh}")
 
     def _on_word_double_click(self, event):
         tk_idx = self.text_area.index(f"@{event.x},{event.y}")
@@ -695,7 +680,7 @@ class ReaderGUI:
         if body:
             self.raw_body = body
             self._bold_spans.clear()
-            self._last_hover_target = ""
+            self._last_hover_chunk = ""
             self.text_area.delete("1.0", tk.END)
             self.text_area.insert(tk.END, self.raw_body)
             self.hover_var.set("正文已加载，点击顶部「分析」让虚词不加粗、其余加粗")
