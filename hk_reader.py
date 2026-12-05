@@ -12,6 +12,12 @@ from bs4 import BeautifulSoup
 
 SECTION_URL = "https://www.thestandard.com.hk/hong-kong/"
 
+APP_DATA_DIR = os.path.join(
+    os.environ.get("APPDATA") or tempfile.gettempdir(),
+    "hk_standard_reader",
+)
+VOCAB_FILE = os.path.join(APP_DATA_DIR, "vocab_book.json")
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -65,6 +71,44 @@ FUNCTION_WORDS = {
 
 _chunk_trans_cache: dict[str, str] = {}
 _word_cache: dict[str, dict] = {}
+
+
+def load_vocab_from_disk() -> list[dict]:
+    try:
+        if not os.path.exists(VOCAB_FILE):
+            return []
+        with open(VOCAB_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        cleaned = []
+        seen = set()
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            w = str(row.get("word", "")).strip().lower()
+            if not w or w in seen:
+                continue
+            seen.add(w)
+            cleaned.append({
+                "word": w,
+                "phonetic": str(row.get("phonetic", "/暂无音标/")),
+                "meaning": str(row.get("meaning", "")),
+                "audio_url": str(row.get("audio_url", "")),
+                "hits": max(1, int(row.get("hits", 1))),
+            })
+        return cleaned
+    except Exception:
+        return []
+
+
+def save_vocab_to_disk(items: list[dict]):
+    try:
+        os.makedirs(APP_DATA_DIR, exist_ok=True)
+        with open(VOCAB_FILE, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 
 def clean_line(text: str) -> str:
@@ -301,15 +345,16 @@ class ReaderGUI:
         self.links: list[str] = []
         self.idx = 0
         self.raw_body = ""
-        self._bold_spans: list[tuple[str, str, str]] = []  # (tk_start, tk_end, chunk_text)
+        self._bold_spans: list[tuple[str, str, str]] = []
         self._hover_timer = None
         self._last_hover_chunk = ""
         self.busy = False
 
-        self.vocab_items: list[dict] = []
-        self._vocab_set: set[str] = set()
+        self.vocab_items: list[dict] = load_vocab_from_disk()
+        self._vocab_set: set[str] = {x["word"] for x in self.vocab_items}
 
         self._build_ui()
+        self._render_vocab_list()
         self.start_load_article(is_next=False)
 
     def _build_ui(self):
@@ -352,7 +397,6 @@ class ReaderGUI:
         )
         self.btn_next.pack(side=tk.LEFT)
 
-        # 悬停加粗块时仅显示该加粗语块的翻译
         trans_bar = tk.Frame(self.root, padx=12, pady=6, bg="#eff6ff")
         trans_bar.pack(fill=tk.X, padx=12, pady=(0, 6))
         self.hover_var = tk.StringVar(value="点击「分析」后虚词保持不加粗、其余加粗，鼠标停留在加粗语块上查看该语块翻译")
@@ -367,7 +411,6 @@ class ReaderGUI:
             font=("Microsoft YaHei UI", 10),
         ).pack(fill=tk.X)
 
-        # 左右分栏：左侧正文，右侧单词本
         main_pane = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, sashwidth=6, bg="#e2e8f0")
         main_pane.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
 
@@ -556,6 +599,7 @@ class ReaderGUI:
             if existing:
                 existing["hits"] = existing.get("hits", 1) + 1
                 self.vocab_items = [existing] + [x for x in self.vocab_items if x["word"] != target_word]
+                save_vocab_to_disk(self.vocab_items)
                 self._render_vocab_list()
                 self.vocab_canvas.yview_moveto(0.0)
                 play_pronunciation(existing["word"], existing.get("audio_url", ""))
@@ -570,6 +614,7 @@ class ReaderGUI:
             "hits": 1,
         }
         self.vocab_items.insert(0, placeholder)
+        save_vocab_to_disk(self.vocab_items)
         self._render_vocab_list()
         self.vocab_canvas.yview_moveto(0.0)
 
@@ -587,12 +632,14 @@ class ReaderGUI:
                 item.update(info)
                 item["hits"] = hits
                 break
+        save_vocab_to_disk(self.vocab_items)
         self._render_vocab_list()
 
     def sort_vocab_by_count(self):
         if len(self.vocab_items) <= 1:
             return
         self.vocab_items.sort(key=lambda x: x.get("hits", 1), reverse=True)
+        save_vocab_to_disk(self.vocab_items)
         self._render_vocab_list()
         self.vocab_canvas.yview_moveto(0.0)
 
@@ -671,6 +718,7 @@ class ReaderGUI:
     def clear_vocab(self):
         self.vocab_items.clear()
         self._vocab_set.clear()
+        save_vocab_to_disk(self.vocab_items)
         self._render_vocab_list()
 
     def start_load_article(self, is_next: bool):
