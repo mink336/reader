@@ -10,7 +10,7 @@ from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
-SECTION_URL = "https://www.thestandard.com.hk/hong-kong/"
+SECTION_URL = "https://www.thestandard.com.hk/section-news-list/section/hong-kong/"
 
 APP_DATA_DIR = os.path.join(
     os.environ.get("APPDATA") or tempfile.gettempdir(),
@@ -126,8 +126,8 @@ def is_valid_paragraph(line: str) -> bool:
     return not any(re.search(pat, line, re.I) for pat in NOISE_PATTERNS)
 
 
-def get_hk_links() -> list[str]:
-    resp = requests.get(SECTION_URL, headers=HEADERS, timeout=12)
+def get_hk_links(base_url: str = SECTION_URL) -> list[str]:
+    resp = requests.get(base_url, headers=HEADERS, timeout=12)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
@@ -137,7 +137,7 @@ def get_hk_links() -> list[str]:
         raw_href = a["href"].strip()
         if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:")):
             continue
-        full_url = urljoin(SECTION_URL, raw_href)
+        full_url = urljoin(base_url, raw_href)
         if "thestandard.com.hk" not in full_url:
             continue
         if re.search(
@@ -361,6 +361,69 @@ class ReaderGUI:
         top = tk.Frame(self.root, padx=12, pady=10, bg="#f8fafc")
         top.pack(fill=tk.X)
 
+        url_row = tk.Frame(top, bg="#f8fafc")
+        url_row.pack(fill=tk.X, pady=(0, 6))
+
+        tk.Label(
+            url_row,
+            text="网址：",
+            bg="#f8fafc",
+            fg="#334155",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side=tk.LEFT)
+
+        self.url_var = tk.StringVar(value=SECTION_URL)
+        self.url_entry = tk.Entry(
+            url_row,
+            textvariable=self.url_var,
+            font=("Segoe UI", 10),
+            bg="#ffffff",
+            fg="#0f172a",
+            relief=tk.SOLID,
+            bd=1,
+        )
+        self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=3)
+        self.url_entry.bind("<Return>", lambda _e: self.start_fetch_custom_url())
+
+        self.btn_fetch = tk.Button(
+            url_row,
+            text="抓取",
+            command=self.start_fetch_custom_url,
+            bg="#0f766e",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=4,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self.btn_fetch.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.btn_analyze = tk.Button(
+            url_row,
+            text="分析",
+            command=self.analyze_article_local,
+            bg="#1d4ed8",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=4,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self.btn_analyze.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.btn_next = tk.Button(
+            url_row,
+            text="抓取下一篇 →",
+            command=lambda: self.start_load_article(is_next=True),
+            bg="#991b1b",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=4,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self.btn_next.pack(side=tk.LEFT)
+
         self.status_var = tk.StringVar(value="正在准备抓取 Hong Kong 栏目...")
         tk.Label(
             top,
@@ -368,34 +431,8 @@ class ReaderGUI:
             anchor="w",
             bg="#f8fafc",
             fg="#334155",
-            font=("Microsoft YaHei UI", 10),
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        self.btn_analyze = tk.Button(
-            top,
-            text="分析",
-            command=self.analyze_article_local,
-            bg="#1d4ed8",
-            fg="#ffffff",
-            relief=tk.FLAT,
-            padx=16,
-            pady=5,
-            font=("Microsoft YaHei UI", 9, "bold"),
-        )
-        self.btn_analyze.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.btn_next = tk.Button(
-            top,
-            text="抓取下一篇 →",
-            command=lambda: self.start_load_article(is_next=True),
-            bg="#991b1b",
-            fg="#ffffff",
-            relief=tk.FLAT,
-            padx=14,
-            pady=5,
-            font=("Microsoft YaHei UI", 9, "bold"),
-        )
-        self.btn_next.pack(side=tk.LEFT)
+            font=("Microsoft YaHei UI", 9),
+        ).pack(fill=tk.X)
 
         trans_bar = tk.Frame(self.root, padx=12, pady=6, bg="#eff6ff")
         trans_bar.pack(fill=tk.X, padx=12, pady=(0, 6))
@@ -501,8 +538,70 @@ class ReaderGUI:
     def _set_busy(self, busy: bool):
         self.busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
+        self.btn_fetch.config(state=state)
         self.btn_next.config(state=state)
         self.btn_analyze.config(state=state)
+
+    def start_fetch_custom_url(self):
+        if self.busy:
+            return
+        raw_url = self.url_var.get().strip()
+        if not raw_url:
+            messagebox.showinfo("提示", "请先输入网址。")
+            return
+        if not raw_url.startswith(("http://", "https://")):
+            raw_url = "https://" + raw_url
+            self.url_var.set(raw_url)
+
+        self._set_busy(True)
+        self.status_var.set(f"正在抓取：{raw_url}")
+
+        def worker():
+            try:
+                is_list_page = bool(
+                    re.search(r"/(section-news-list|section|category|tag|archive|sitemap)/?", raw_url, re.I)
+                    or raw_url.rstrip("/").endswith(
+                        ("hong-kong", "china", "world", "business", "opinion", "lifestyle")
+                    )
+                )
+                if is_list_page:
+                    self.links = get_hk_links(raw_url)
+                    self.idx = 0
+                    if not self.links:
+                        body = fetch_pure_body(raw_url)
+                        msg = "已提取当前页面纯正文" if body else "未找到可用文章链接或有效正文"
+                        self.root.after(0, lambda: self._on_load_done(body, msg))
+                        return
+
+                    body = ""
+                    for offset in range(len(self.links)):
+                        target_idx = (self.idx + offset) % len(self.links)
+                        try:
+                            candidate = fetch_pure_body(self.links[target_idx])
+                        except Exception:
+                            candidate = ""
+                        if candidate:
+                            self.idx = target_idx
+                            body = candidate
+                            break
+                    msg = (
+                        f"第 {self.idx + 1} / {len(self.links)} 篇 · 点「分析」虚词不加粗，双击单词加入右侧单词本"
+                        if body
+                        else "未能提取到有效正文"
+                    )
+                    self.root.after(0, lambda: self._on_load_done(body, msg))
+                else:
+                    body = fetch_pure_body(raw_url)
+                    msg = (
+                        "单篇网页纯正文已加载 · 点「分析」虚词不加粗，双击单词加入右侧单词本"
+                        if body
+                        else "未能从该网址提取到有效正文"
+                    )
+                    self.root.after(0, lambda: self._on_load_done(body, msg))
+            except Exception as exc:
+                self.root.after(0, lambda: self._on_load_done("", f"抓取失败：{exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def analyze_article_local(self):
         if not self.raw_body.strip():
@@ -729,8 +828,9 @@ class ReaderGUI:
 
         def worker():
             try:
+                current_section = self.url_var.get().strip() or SECTION_URL
                 if not self.links:
-                    self.links = get_hk_links()
+                    self.links = get_hk_links(current_section)
                     self.idx = 0
                 elif is_next:
                     self.idx = (self.idx + 1) % len(self.links)
