@@ -10,7 +10,7 @@ from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
-SECTION_URL = "https://www.thestandard.com.hk/hong-kong/"
+SECTION_URL = "https://www.thestandard.com.hk/section-news-list/section/hong-kong/"
 
 HEADERS = {
     "User-Agent": (
@@ -295,8 +295,8 @@ class ReaderGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("The Standard · Hong Kong 语块阅读与单词本")
-        self.root.geometry("1160x740")
-        self.root.minsize(860, 540)
+        self.root.geometry("1180x740")
+        self.root.minsize(880, 540)
 
         self.links: list[str] = []
         self.idx = 0
@@ -361,7 +361,7 @@ class ReaderGUI:
             textvariable=self.hover_var,
             anchor="w",
             justify=tk.LEFT,
-            wraplength=1100,
+            wraplength=1120,
             bg="#eff6ff",
             fg="#1e3a8a",
             font=("Microsoft YaHei UI", 10),
@@ -394,7 +394,7 @@ class ReaderGUI:
         self.text_area.bind("<Double-Button-1>", self._on_word_double_click)
         main_pane.add(left_frame, stretch="always", minsize=480)
 
-        right_frame = tk.Frame(main_pane, bg="#f8fafc", width=360)
+        right_frame = tk.Frame(main_pane, bg="#f8fafc", width=380)
         right_header = tk.Frame(right_frame, bg="#f8fafc", padx=10, pady=8)
         right_header.pack(fill=tk.X)
 
@@ -407,6 +407,18 @@ class ReaderGUI:
             fg="#0f172a",
             font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        tk.Button(
+            right_header,
+            text="按次数排序",
+            command=self.sort_vocab_by_count,
+            bg="#dbeafe",
+            fg="#1e40af",
+            relief=tk.FLAT,
+            padx=8,
+            pady=2,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side=tk.RIGHT, padx=(0, 6))
 
         tk.Button(
             right_header,
@@ -441,7 +453,7 @@ class ReaderGUI:
         self.vocab_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
-        main_pane.add(right_frame, stretch="never", minsize=300)
+        main_pane.add(right_frame, stretch="never", minsize=320)
 
     def _set_busy(self, busy: bool):
         self.busy = busy
@@ -542,6 +554,10 @@ class ReaderGUI:
         if target_word in self._vocab_set:
             existing = next((x for x in self.vocab_items if x["word"] == target_word), None)
             if existing:
+                existing["hits"] = existing.get("hits", 1) + 1
+                self.vocab_items = [existing] + [x for x in self.vocab_items if x["word"] != target_word]
+                self._render_vocab_list()
+                self.vocab_canvas.yview_moveto(0.0)
                 play_pronunciation(existing["word"], existing.get("audio_url", ""))
             return
 
@@ -551,9 +567,11 @@ class ReaderGUI:
             "phonetic": "查询中...",
             "meaning": "正在获取词义...",
             "audio_url": "",
+            "hits": 1,
         }
         self.vocab_items.insert(0, placeholder)
         self._render_vocab_list()
+        self.vocab_canvas.yview_moveto(0.0)
 
         def worker():
             info = lookup_word_info(target_word)
@@ -565,9 +583,18 @@ class ReaderGUI:
         w = info.get("word", "")
         for item in self.vocab_items:
             if item["word"] == w:
+                hits = item.get("hits", 1)
                 item.update(info)
+                item["hits"] = hits
                 break
         self._render_vocab_list()
+
+    def sort_vocab_by_count(self):
+        if len(self.vocab_items) <= 1:
+            return
+        self.vocab_items.sort(key=lambda x: x.get("hits", 1), reverse=True)
+        self._render_vocab_list()
+        self.vocab_canvas.yview_moveto(0.0)
 
     def _render_vocab_list(self):
         for child in self.vocab_list_frame.winfo_children():
@@ -576,6 +603,7 @@ class ReaderGUI:
         self.vocab_title_var.set(f"单词本（{len(self.vocab_items)} 词）")
 
         for item in self.vocab_items:
+            hits = item.get("hits", 1)
             card = tk.Frame(
                 self.vocab_list_frame,
                 bg="#ffffff",
@@ -596,6 +624,16 @@ class ReaderGUI:
                 fg="#0f172a",
                 font=("Segoe UI", 11, "bold"),
             ).pack(side=tk.LEFT)
+
+            tk.Label(
+                top_row,
+                text=f"  ×{hits}",
+                bg="#fef3c7",
+                fg="#92400e",
+                padx=5,
+                pady=1,
+                font=("Microsoft YaHei UI", 8, "bold"),
+            ).pack(side=tk.LEFT, padx=(6, 0))
 
             tk.Label(
                 top_row,
@@ -624,7 +662,7 @@ class ReaderGUI:
                 text=item.get("meaning", ""),
                 anchor="w",
                 justify=tk.LEFT,
-                wraplength=290,
+                wraplength=310,
                 bg="#ffffff",
                 fg="#334155",
                 font=("Microsoft YaHei UI", 9),
