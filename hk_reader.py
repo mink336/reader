@@ -5,18 +5,26 @@ import subprocess
 import tempfile
 import threading
 import tkinter as tk
-from tkinter import messagebox, scrolledtext
+from tkinter import messagebox, scrolledtext, ttk
 from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
 SECTION_URL = "https://www.thestandard.com.hk/hong-kong/"
 
+PRESET_URLS = [
+    "https://www.thestandard.com.hk/hong-kong/",
+    "https://www.thestandard.com.hk/opinion/",
+    "https://www.thestandard.com.hk/china/",
+    "https://www.thestandard.com.hk/business/",
+]
+
 APP_DATA_DIR = os.path.join(
     os.environ.get("APPDATA") or tempfile.gettempdir(),
     "hk_standard_reader",
 )
 VOCAB_FILE = os.path.join(APP_DATA_DIR, "vocab_book.json")
+SETTINGS_FILE = os.path.join(APP_DATA_DIR, "settings.json")
 
 HEADERS = {
     "User-Agent": (
@@ -71,6 +79,71 @@ FUNCTION_WORDS = {
 
 _chunk_trans_cache: dict[str, str] = {}
 _word_cache: dict[str, dict] = {}
+
+
+def load_url_settings() -> dict:
+    default_cfg = {
+        "last_url": SECTION_URL,
+        "recent_urls": list(PRESET_URLS),
+    }
+    try:
+        if not os.path.exists(SETTINGS_FILE):
+            return default_cfg
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return default_cfg
+
+        last_url = str(data.get("last_url") or SECTION_URL).strip()
+        if "section-news-list/section/" in last_url:
+            last_url = SECTION_URL
+
+        raw_list = data.get("recent_urls")
+        merged: list[str] = []
+
+        if isinstance(raw_list, list):
+            for u in raw_list:
+                s = str(u).strip()
+                if s and "section-news-list/section/" not in s and s not in merged:
+                    merged.append(s)
+
+        for u in PRESET_URLS:
+            if u not in merged:
+                merged.append(u)
+
+        if last_url and last_url not in merged:
+            merged.insert(0, last_url)
+
+        return {
+            "last_url": last_url or SECTION_URL,
+            "recent_urls": merged[:20],
+        }
+    except Exception:
+        return default_cfg
+
+
+def save_url_settings(last_url: str, recent_urls: list[str]):
+    try:
+        os.makedirs(APP_DATA_DIR, exist_ok=True)
+        clean_recent = []
+        if last_url and last_url.strip():
+            clean_recent.append(last_url.strip())
+        for u in recent_urls:
+            s = str(u).strip()
+            if s and s not in clean_recent:
+                clean_recent.append(s)
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "last_url": last_url.strip() or SECTION_URL,
+                    "recent_urls": clean_recent[:20],
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+    except Exception:
+        pass
 
 
 def load_vocab_from_disk() -> list[dict]:
@@ -131,29 +204,30 @@ def get_hk_links(base_url: str = SECTION_URL) -> list[str]:
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
+    base_clean = base_url.rstrip("/").lower()
     links = []
     seen = set()
     for a in soup.find_all("a", href=True):
         raw_href = a["href"].strip()
         if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:")):
             continue
-        full_url = urljoin(base_url, raw_href)
+        full_url = urljoin(base_url, raw_href).split("#", 1)[0].strip()
         if "thestandard.com.hk" not in full_url:
             continue
-        if re.search(
-            r"/(section-news-list|hong-kong|china|world|business|lifestyle|sport|opinion|video)/?$",
-            full_url,
-            re.I,
-        ):
+        if full_url.rstrip("/").lower() == base_clean:
             continue
-        if re.search(r"\.(jpg|jpeg|png|gif|webp|pdf|css|js|xml)$", full_url, re.I):
+        if re.search(r"\.(jpg|jpeg|png|gif|webp|pdf|css|js|xml|svg|ico)$", full_url, re.I):
             continue
-        path = full_url.split("thestandard.com.hk", 1)[-1]
-        if re.search(r"/\d+", path) or path.count("/") >= 3:
+        if re.search(r"/(privacy|terms|contact|about|subscribe|advertise|login|search)(/|$)", full_url, re.I):
+            continue
+
+        path = full_url.split("thestandard.com.hk", 1)[-1].strip("/")
+        segments = [seg for seg in path.split("/") if seg]
+        if re.search(r"\d{4,}|-\d+", path) or len(segments) >= 2:
             if full_url not in seen:
                 seen.add(full_url)
                 links.append(full_url)
-    return links[:20]
+    return links[:40]
 
 
 def fetch_pure_body(url: str) -> str:
@@ -342,6 +416,10 @@ class ReaderGUI:
         self.root.geometry("1180x740")
         self.root.minsize(880, 540)
 
+        url_cfg = load_url_settings()
+        self.last_url: str = url_cfg["last_url"]
+        self.recent_urls: list[str] = url_cfg["recent_urls"]
+
         self.links: list[str] = []
         self.idx = 0
         self.raw_body = ""
@@ -372,18 +450,16 @@ class ReaderGUI:
             font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(side=tk.LEFT)
 
-        self.url_var = tk.StringVar(value=SECTION_URL)
-        self.url_entry = tk.Entry(
+        self.url_var = tk.StringVar(value=self.last_url)
+        self.url_combo = ttk.Combobox(
             url_row,
             textvariable=self.url_var,
+            values=self.recent_urls,
             font=("Segoe UI", 10),
-            bg="#ffffff",
-            fg="#0f172a",
-            relief=tk.SOLID,
-            bd=1,
         )
-        self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=3)
-        self.url_entry.bind("<Return>", lambda _e: self.start_fetch_custom_url())
+        self.url_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=2)
+        self.url_combo.bind("<Return>", lambda _e: self.start_fetch_custom_url())
+        self.url_combo.bind("<<ComboboxSelected>>", lambda _e: self.start_fetch_custom_url())
 
         self.btn_fetch = tk.Button(
             url_row,
@@ -424,7 +500,7 @@ class ReaderGUI:
         )
         self.btn_next.pack(side=tk.LEFT)
 
-        self.status_var = tk.StringVar(value="正在准备抓取 Hong Kong 栏目...")
+        self.status_var = tk.StringVar(value="正在准备抓取文章...")
         tk.Label(
             top,
             textvariable=self.status_var,
@@ -542,6 +618,16 @@ class ReaderGUI:
         self.btn_next.config(state=state)
         self.btn_analyze.config(state=state)
 
+    def _remember_url(self, url: str):
+        clean_u = url.strip()
+        if not clean_u:
+            return
+        self.last_url = clean_u
+        self.recent_urls = [clean_u] + [u for u in self.recent_urls if u != clean_u]
+        self.recent_urls = self.recent_urls[:20]
+        save_url_settings(self.last_url, self.recent_urls)
+        self.url_combo["values"] = self.recent_urls
+
     def start_fetch_custom_url(self):
         if self.busy:
             return
@@ -560,8 +646,17 @@ class ReaderGUI:
             try:
                 is_list_page = bool(
                     re.search(r"/(section-news-list|section|category|tag|archive|sitemap)/?", raw_url, re.I)
-                    or raw_url.rstrip("/").endswith(
-                        ("hong-kong", "china", "world", "business", "opinion", "lifestyle")
+                    or raw_url.rstrip("/").lower().endswith(
+                        (
+                            "thestandard.com.hk",
+                            "hong-kong",
+                            "opinion",
+                            "china",
+                            "world",
+                            "business",
+                            "lifestyle",
+                            "sport",
+                        )
                     )
                 )
                 if is_list_page:
@@ -591,6 +686,8 @@ class ReaderGUI:
                     )
                     self.root.after(0, lambda: self._on_load_done(body, msg))
                 else:
+                    self.links = []
+                    self.idx = 0
                     body = fetch_pure_body(raw_url)
                     msg = (
                         "单篇网页纯正文已加载 · 点「分析」虚词不加粗，双击单词加入右侧单词本"
@@ -824,11 +921,11 @@ class ReaderGUI:
         if self.busy:
             return
         self._set_busy(True)
-        self.status_var.set("正在抓取下一篇纯正文..." if is_next else "正在获取 Hong Kong 栏目文章...")
+        self.status_var.set("正在抓取下一篇纯正文..." if is_next else "正在获取文章...")
 
         def worker():
             try:
-                current_section = self.url_var.get().strip() or SECTION_URL
+                current_section = self.url_var.get().strip() or self.last_url or SECTION_URL
                 if not self.links:
                     self.links = get_hk_links(current_section)
                     self.idx = 0
@@ -836,7 +933,13 @@ class ReaderGUI:
                     self.idx = (self.idx + 1) % len(self.links)
 
                 if not self.links:
-                    self.root.after(0, lambda: self._on_load_done("", "未找到可用文章链接"))
+                    body = fetch_pure_body(current_section)
+                    msg = (
+                        "单篇网页纯正文已加载 · 点「分析」虚词不加粗，双击单词加入右侧单词本"
+                        if body
+                        else "未找到可用文章链接或有效正文"
+                    )
+                    self.root.after(0, lambda: self._on_load_done(body, msg))
                     return
 
                 body = ""
@@ -864,6 +967,9 @@ class ReaderGUI:
     def _on_load_done(self, body: str, msg: str):
         self.status_var.set(msg)
         if body:
+            current_u = self.url_var.get().strip()
+            if current_u:
+                self._remember_url(current_u)
             self.raw_body = body
             self._bold_spans.clear()
             self._last_hover_chunk = ""
